@@ -35,10 +35,17 @@ npm install
 npm start
 ```
 
+## Politeness (Stage 1+)
+
+- **User-Agent:** `FlyRankInternship-A9/1.0 (+https://github.com/killeresis/the_polite_scraper)`
+- **Timeout:** 10 seconds per request
+- **Status check:** only HTTP 200 is treated as a successful page
+- **Cache:** HTML is saved under `cache/`; development re-reads the file instead of re-hitting the site
+
 ## Status
 
 - [x] Stage 0 — classify scraping target
-- [ ] Stage 1 — fetch and cache HTML
+- [x] Stage 1 — fetch and cache HTML
 - [ ] Stage 2 — discover three catalogue pages
 - [ ] Stage 3 — extract book details
 - [ ] Stage 4 — validate normalized records
