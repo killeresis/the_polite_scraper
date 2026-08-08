@@ -10,6 +10,7 @@ const CACHE_DIR = join(ROOT, "cache");
 const OUTPUT_DIR = join(ROOT, "output");
 const BOOKS_PATH = join(OUTPUT_DIR, "books.json");
 const ERRORS_PATH = join(OUTPUT_DIR, "errors.json");
+const REPORT_PATH = join(OUTPUT_DIR, "run-report.json");
 
 const START_URL = "https://books.toscrape.com/catalogue/page-1.html";
 const MAX_CATALOGUE_PAGES = 3;
@@ -17,12 +18,15 @@ const USER_AGENT =
   "FlyRankInternship-A9/1.0 (+https://github.com/killeresis/the_polite_scraper)";
 const FETCH_TIMEOUT_MS = 10_000;
 const REQUEST_DELAY_MS = 500;
+const RETRY_WAIT_MS = 1_000;
 
-const httpsUrl = z
-  .url()
-  .refine((value) => value.startsWith("https://"), {
-    message: "URL must start with https://",
-  });
+/** Deliberate bad URL (Stage 5 proof). One request; 404 is not retried. */
+const PROOF_BAD_URL =
+  "https://books.toscrape.com/catalogue/definitely-not-a-real-book-stage5_0/index.html";
+
+const httpsUrl = z.url().refine((value) => value.startsWith("https://"), {
+  message: "URL must start with https://",
+});
 
 /** Finished record shape — validated before anything is stored. */
 export const BookRecordSchema = z.object({
@@ -36,6 +40,20 @@ export const BookRecordSchema = z.object({
   source_page: httpsUrl,
   fetched_at: z.iso.datetime(),
 });
+
+class HttpStatusError extends Error {
+  constructor(status, statusText, url) {
+    super(`HTTP ${status} ${statusText} for ${url}`);
+    this.name = "HttpStatusError";
+    this.status = status;
+    this.url = url;
+  }
+}
+
+const runStats = {
+  pagesFetched: 0,
+  cacheHits: 0,
+};
 
 let lastNetworkAt = 0;
 
@@ -52,6 +70,55 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isTimeoutError(err) {
+  return (
+    err?.name === "TimeoutError" ||
+    err?.name === "AbortError" ||
+    err?.code === "ABORT_ERR"
+  );
+}
+
+/** Retry once on timeout or 5xx. Never retry 404 or 403. */
+function shouldRetry(err) {
+  if (isTimeoutError(err)) return true;
+  if (err instanceof HttpStatusError && err.status >= 500 && err.status <= 599) {
+    return true;
+  }
+  return false;
+}
+
+async function politeFetch(url) {
+  const sinceLast = Date.now() - lastNetworkAt;
+  if (lastNetworkAt > 0 && sinceLast < REQUEST_DELAY_MS) {
+    await sleep(REQUEST_DELAY_MS - sinceLast);
+  }
+
+  const response = await fetch(url, {
+    headers: { "User-Agent": USER_AGENT },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  lastNetworkAt = Date.now();
+  runStats.pagesFetched += 1;
+
+  if (response.status !== 200) {
+    throw new HttpStatusError(response.status, response.statusText, url);
+  }
+
+  return response.text();
+}
+
+async function fetchWithOneRetry(url) {
+  try {
+    return await politeFetch(url);
+  } catch (err) {
+    if (!shouldRetry(err)) throw err;
+
+    console.warn(`RETRY  ${url}  after ${err.message ?? err}`);
+    await sleep(RETRY_WAIT_MS);
+    return politeFetch(url);
+  }
+}
+
 /**
  * Fetch once, cache once.
  * Real requests: identifying user-agent, timeout, status 200 only, ≥500ms between them.
@@ -64,30 +131,14 @@ async function getCachedHtml(url, cacheFileName, { log = true } = {}) {
     const html = await readFile(cachePath, "utf8");
     const { mtime } = await stat(cachePath);
     const size = Buffer.byteLength(html, "utf8");
+    runStats.cacheHits += 1;
     if (log) console.log(`CACHE HIT  ${cacheFileName}  size=${size} bytes`);
     return { html, fromCache: true, fetchedAt: mtime.toISOString() };
   }
 
-  const sinceLast = Date.now() - lastNetworkAt;
-  if (lastNetworkAt > 0 && sinceLast < REQUEST_DELAY_MS) {
-    await sleep(REQUEST_DELAY_MS - sinceLast);
-  }
-
   if (log) console.log(`FETCH  ${url}`);
 
-  const response = await fetch(url, {
-    headers: { "User-Agent": USER_AGENT },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  lastNetworkAt = Date.now();
-
-  if (response.status !== 200) {
-    throw new Error(
-      `Fetch failed for ${url}: expected status 200, got ${response.status} ${response.statusText}`,
-    );
-  }
-
-  const html = await response.text();
+  const html = await fetchWithOneRetry(url);
   const fetchedAt = new Date().toISOString();
   await mkdir(CACHE_DIR, { recursive: true });
   await writeFile(cachePath, html, "utf8");
@@ -212,35 +263,37 @@ async function discoverBooks() {
   return books;
 }
 
+/**
+ * Fetch/extract each book separately. One broken page is logged and skipped.
+ */
 async function extractAllRawRecords(books) {
   const records = [];
-  let fetched = 0;
-  let cacheHits = 0;
+  const failedPages = [];
 
   for (const book of books) {
-    const cacheFileName = bookCacheFileName(book.productUrl);
-    const { html, fromCache, fetchedAt } = await getCachedHtml(
-      book.productUrl,
-      cacheFileName,
-      { log: false },
-    );
+    try {
+      const cacheFileName = bookCacheFileName(book.productUrl);
+      const { html, fetchedAt } = await getCachedHtml(
+        book.productUrl,
+        cacheFileName,
+        { log: false },
+      );
 
-    if (fromCache) cacheHits += 1;
-    else {
-      fetched += 1;
-      console.log(`FETCH  ${book.productUrl}`);
+      records.push(
+        extractRawRecord(html, {
+          productUrl: book.productUrl,
+          sourcePage: book.sourcePage,
+          fetchedAt,
+        }),
+      );
+    } catch (err) {
+      const reason = err.message ?? String(err);
+      console.error(`SKIP  ${book.productUrl}  ${reason}`);
+      failedPages.push({ url: book.productUrl, reason });
     }
-
-    records.push(
-      extractRawRecord(html, {
-        productUrl: book.productUrl,
-        sourcePage: book.sourcePage,
-        fetchedAt,
-      }),
-    );
   }
 
-  return { records, fetched, cacheHits };
+  return { records, failedPages };
 }
 
 /**
@@ -258,7 +311,9 @@ function validateAndDedupe(rawRecords) {
     if (!result.success) {
       errors.push({
         product_url: raw.product_url ?? null,
-        reason: result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`),
+        reason: result.error.issues.map(
+          (i) => `${i.path.join(".") || "(root)"}: ${i.message}`,
+        ),
         record: candidate,
       });
       continue;
@@ -270,32 +325,57 @@ function validateAndDedupe(rawRecords) {
   return { books: [...validByUrl.values()], errors };
 }
 
-async function writeOutput(books, errors) {
+async function writeOutput(books, errors, report) {
   await mkdir(OUTPUT_DIR, { recursive: true });
   await writeFile(BOOKS_PATH, JSON.stringify(books, null, 2) + "\n", "utf8");
   await writeFile(ERRORS_PATH, JSON.stringify(errors, null, 2) + "\n", "utf8");
+  await writeFile(REPORT_PATH, JSON.stringify(report, null, 2) + "\n", "utf8");
 }
 
 async function main() {
-  const discovered = await discoverBooks();
-  const { records, fetched, cacheHits } = await extractAllRawRecords(discovered);
-  const { books, errors } = validateAndDedupe(records);
-  await writeOutput(books, errors);
+  const startedAt = new Date();
+  runStats.pagesFetched = 0;
+  runStats.cacheHits = 0;
 
-  const pricesAreNumbers = books.every((b) => typeof b.price_gbp === "number");
-  const urlsAreHttps = books.every((b) => b.product_url.startsWith("https://"));
+  const discovered = await discoverBooks();
+
+  // Stage 5 proof: one made-up URL on our side. Expect 404, no retry, run continues.
+  discovered.push({
+    productUrl: PROOF_BAD_URL,
+    sourcePage: START_URL,
+  });
+  console.log(`PROOF  injected bad URL: ${PROOF_BAD_URL}`);
+
+  const { records, failedPages } = await extractAllRawRecords(discovered);
+  const { books, errors } = validateAndDedupe(records);
+
+  const finishedAt = new Date();
+  const report = {
+    start_time: startedAt.toISOString(),
+    end_time: finishedAt.toISOString(),
+    duration_ms: finishedAt.getTime() - startedAt.getTime(),
+    pages_fetched: runStats.pagesFetched,
+    cache_hits: runStats.cacheHits,
+    valid_records: books.length,
+    invalid_records: errors.length,
+    failed_pages: failedPages.length,
+    failed_page_details: failedPages,
+  };
+
+  await writeOutput(books, errors, report);
 
   console.log("\n--- sample normalized record ---");
   console.log(JSON.stringify(books[0], null, 2));
   console.log("---");
   console.log(
-    `detail_pages=${records.length}  network_fetches=${fetched}  cache_hits=${cacheHits}`,
+    `valid=${books.length}  invalid=${errors.length}  failed_pages=${failedPages.length}`,
   );
   console.log(
-    `valid=${books.length}  invalid=${errors.length}  price_gbp_numbers=${pricesAreNumbers}  https_urls=${urlsAreHttps}`,
+    `pages_fetched=${report.pages_fetched}  cache_hits=${report.cache_hits}  duration_ms=${report.duration_ms}`,
   );
   console.log(`wrote ${BOOKS_PATH}`);
   console.log(`wrote ${ERRORS_PATH}`);
+  console.log(`wrote ${REPORT_PATH}`);
 }
 
 main().catch((err) => {

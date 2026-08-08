@@ -60,6 +60,13 @@ Each stored book in `output/books.json`:
 
 Invalid records are written to `output/errors.json` with a reason — they never enter `books.json`.
 
+## Failure handling & report (Stage 5)
+
+- Each detail page is handled on its own — one failure is logged and skipped
+- Timeout / 5xx: wait 1s and retry **once**; never retry 404 or 403
+- Every run writes `output/run-report.json` (start time, duration, fetches, cache hits, valid/invalid/failed counts)
+- A deliberate fake book URL is injected to prove the run still finishes with 60 good records
+
 ## Status
 
 - [x] Stage 0 — classify scraping target
@@ -67,5 +74,5 @@ Invalid records are written to `output/errors.json` with a reason — they never
 - [x] Stage 2 — discover three catalogue pages
 - [x] Stage 3 — extract book details
 - [x] Stage 4 — validate normalized records
-- [ ] Stage 5 — survive failures, report the run
+- [x] Stage 5 — survive failures, report the run
 - [ ] Stage 6 — publish scraper evidence

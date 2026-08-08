@@ -1,0 +1,16 @@
+{
+  "start_time": "2026-08-08T10:54:05.317Z",
+  "end_time": "2026-08-08T10:54:06.158Z",
+  "duration_ms": 841,
+  "pages_fetched": 1,
+  "cache_hits": 63,
+  "valid_records": 60,
+  "invalid_records": 0,
+  "failed_pages": 1,
+  "failed_page_details": [
+    {
+      "url": "https://books.toscrape.com/catalogue/definitely-not-a-real-book-stage5_0/index.html",
+      "reason": "HTTP 404 Not Found for https://books.toscrape.com/catalogue/definitely-not-a-real-book-stage5_0/index.html"
+    }
+  ]
+}
