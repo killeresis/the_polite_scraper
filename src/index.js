@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, access } from "node:fs/promises";
+import { mkdir, readFile, writeFile, access, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cheerio from "cheerio";
@@ -34,14 +34,15 @@ function sleep(ms) {
  * Real requests: identifying user-agent, timeout, status 200 only, ≥500ms between them.
  * Cache hits: no network, no delay.
  */
-async function getCachedHtml(url, cacheFileName) {
+async function getCachedHtml(url, cacheFileName, { log = true } = {}) {
   const cachePath = join(CACHE_DIR, cacheFileName);
 
   if (await fileExists(cachePath)) {
     const html = await readFile(cachePath, "utf8");
+    const { mtime } = await stat(cachePath);
     const size = Buffer.byteLength(html, "utf8");
-    console.log(`CACHE HIT  ${cacheFileName}  size=${size} bytes`);
-    return { html, fromCache: true };
+    if (log) console.log(`CACHE HIT  ${cacheFileName}  size=${size} bytes`);
+    return { html, fromCache: true, fetchedAt: mtime.toISOString() };
   }
 
   const sinceLast = Date.now() - lastNetworkAt;
@@ -49,7 +50,7 @@ async function getCachedHtml(url, cacheFileName) {
     await sleep(REQUEST_DELAY_MS - sinceLast);
   }
 
-  console.log(`FETCH  ${url}`);
+  if (log) console.log(`FETCH  ${url}`);
 
   const response = await fetch(url, {
     headers: { "User-Agent": USER_AGENT },
@@ -64,12 +65,13 @@ async function getCachedHtml(url, cacheFileName) {
   }
 
   const html = await response.text();
+  const fetchedAt = new Date().toISOString();
   await mkdir(CACHE_DIR, { recursive: true });
   await writeFile(cachePath, html, "utf8");
 
   const size = Buffer.byteLength(html, "utf8");
-  console.log(`FETCH OK  saved ${cacheFileName}  size=${size} bytes`);
-  return { html, fromCache: false };
+  if (log) console.log(`FETCH OK  saved ${cacheFileName}  size=${size} bytes`);
+  return { html, fromCache: false, fetchedAt };
 }
 
 function extractBookUrls(html, pageUrl) {
@@ -92,36 +94,122 @@ function extractNextPageUrl(html, pageUrl) {
   return new URL(href, pageUrl).href;
 }
 
+function bookCacheFileName(productUrl) {
+  const parts = new URL(productUrl).pathname.split("/").filter(Boolean);
+  const slug = parts.at(-2) ?? parts.at(-1) ?? "unknown";
+  return `book-${slug}.html`;
+}
+
+function extractRatingText($product) {
+  const classes = ($product.find("p.star-rating").attr("class") ?? "").split(/\s+/);
+  return classes.find((c) => c && c !== "star-rating") ?? null;
+}
+
 /**
- * Walk the catalogue's own "next" links for 3 pages, collect book detail URLs.
+ * Raw record from a book detail page. Selectors scoped to the product area.
+ * Missing description → null (never invented).
  */
-async function discoverBookUrls() {
-  const discovered = [];
+function extractRawRecord(html, { productUrl, sourcePage, fetchedAt }) {
+  const $ = cheerio.load(html);
+  const product = $("div.product_main");
+
+  const title = product.find("h1").first().text().trim() || null;
+  const price_text = product.find("p.price_color").first().text().trim() || null;
+  const availability_text =
+    product.find("p.availability").first().text().replace(/\s+/g, " ").trim() ||
+    null;
+  const rating_text = extractRatingText(product);
+
+  const descriptionHeader = $("#product_description");
+  let description = null;
+  if (descriptionHeader.length) {
+    const text = descriptionHeader.next("p").text().trim();
+    description = text || null;
+  }
+
+  return {
+    title,
+    product_url: productUrl,
+    price_text,
+    availability_text,
+    rating_text,
+    description,
+    source_page: sourcePage,
+    fetched_at: fetchedAt,
+  };
+}
+
+/**
+ * Walk the catalogue's own "next" links for 3 pages, collect unique book URLs
+ * with the catalogue page they were found on (provenance).
+ */
+async function discoverBooks() {
+  const byUrl = new Map();
   let pageUrl = START_URL;
   let cataloguePages = 0;
+  let discovered = 0;
 
   for (let pageNum = 1; pageNum <= MAX_CATALOGUE_PAGES && pageUrl; pageNum++) {
     const cacheFileName = `catalogue-page-${pageNum}.html`;
     const { html } = await getCachedHtml(pageUrl, cacheFileName);
     cataloguePages += 1;
 
-    discovered.push(...extractBookUrls(html, pageUrl));
+    for (const productUrl of extractBookUrls(html, pageUrl)) {
+      discovered += 1;
+      if (!byUrl.has(productUrl)) {
+        byUrl.set(productUrl, { productUrl, sourcePage: pageUrl });
+      }
+    }
 
     if (pageNum >= MAX_CATALOGUE_PAGES) break;
     pageUrl = extractNextPageUrl(html, pageUrl);
   }
 
-  const uniqueUrls = [...new Set(discovered)];
-
+  const books = [...byUrl.values()];
   console.log(
-    `catalogue_pages=${cataloguePages}  discovered=${discovered.length}  unique_urls=${uniqueUrls.length}`,
+    `catalogue_pages=${cataloguePages}  discovered=${discovered}  unique_urls=${books.length}`,
   );
+  return books;
+}
 
-  return uniqueUrls;
+async function extractAllRawRecords(books) {
+  const records = [];
+  let fetched = 0;
+  let cacheHits = 0;
+
+  for (const book of books) {
+    const cacheFileName = bookCacheFileName(book.productUrl);
+    const { html, fromCache, fetchedAt } = await getCachedHtml(
+      book.productUrl,
+      cacheFileName,
+      { log: true },
+    );
+
+    if (fromCache) cacheHits += 1;
+    else fetched += 1;
+
+    records.push(
+      extractRawRecord(html, {
+        productUrl: book.productUrl,
+        sourcePage: book.sourcePage,
+        fetchedAt,
+      }),
+    );
+  }
+
+  return { records, fetched, cacheHits };
 }
 
 async function main() {
-  await discoverBookUrls();
+  const books = await discoverBooks();
+  const { records, fetched, cacheHits } = await extractAllRawRecords(books);
+
+  console.log("\n--- sample raw record ---");
+  console.log(JSON.stringify(records[0], null, 2));
+  console.log("---");
+  console.log(
+    `detail_pages=${records.length}  network_fetches=${fetched}  cache_hits=${cacheHits}`,
+  );
 }
 
 main().catch((err) => {

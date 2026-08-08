@@ -47,7 +47,7 @@ npm start
 - [x] Stage 0 — classify scraping target
 - [x] Stage 1 — fetch and cache HTML
 - [x] Stage 2 — discover three catalogue pages
-- [ ] Stage 3 — extract book details
+- [x] Stage 3 — extract book details
 - [ ] Stage 4 — validate normalized records
 - [ ] Stage 5 — survive failures, report the run
 - [ ] Stage 6 — publish scraper evidence
