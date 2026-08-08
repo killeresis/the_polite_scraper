@@ -1,0 +1,13 @@
+# Cache — do not commit downloaded HTML
+cache/
+
+# Node
+node_modules/
+npm-debug.log*
+.env
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
