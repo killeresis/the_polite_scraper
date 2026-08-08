@@ -2,10 +2,14 @@ import { mkdir, readFile, writeFile, access, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cheerio from "cheerio";
+import { z } from "zod";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const CACHE_DIR = join(ROOT, "cache");
+const OUTPUT_DIR = join(ROOT, "output");
+const BOOKS_PATH = join(OUTPUT_DIR, "books.json");
+const ERRORS_PATH = join(OUTPUT_DIR, "errors.json");
 
 const START_URL = "https://books.toscrape.com/catalogue/page-1.html";
 const MAX_CATALOGUE_PAGES = 3;
@@ -13,6 +17,25 @@ const USER_AGENT =
   "FlyRankInternship-A9/1.0 (+https://github.com/killeresis/the_polite_scraper)";
 const FETCH_TIMEOUT_MS = 10_000;
 const REQUEST_DELAY_MS = 500;
+
+const httpsUrl = z
+  .url()
+  .refine((value) => value.startsWith("https://"), {
+    message: "URL must start with https://",
+  });
+
+/** Finished record shape — validated before anything is stored. */
+export const BookRecordSchema = z.object({
+  title: z.string().min(1),
+  product_url: httpsUrl,
+  price_text: z.string().min(1),
+  price_gbp: z.number().finite().nonnegative(),
+  availability_text: z.string().min(1),
+  rating_text: z.string().min(1),
+  description: z.string().min(1).nullable(),
+  source_page: httpsUrl,
+  fetched_at: z.iso.datetime(),
+});
 
 let lastNetworkAt = 0;
 
@@ -139,6 +162,23 @@ function extractRawRecord(html, { productUrl, sourcePage, fetchedAt }) {
   };
 }
 
+/** "£51.77" → 51.77 (or null if unparseable). */
+function parsePriceGbp(priceText) {
+  if (typeof priceText !== "string") return null;
+  const match = priceText.replace(",", "").match(/(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Raw strings → clean record (still unvalidated). */
+function normalizeRecord(raw) {
+  return {
+    ...raw,
+    price_gbp: parsePriceGbp(raw.price_text),
+  };
+}
+
 /**
  * Walk the catalogue's own "next" links for 3 pages, collect unique book URLs
  * with the catalogue page they were found on (provenance).
@@ -182,11 +222,14 @@ async function extractAllRawRecords(books) {
     const { html, fromCache, fetchedAt } = await getCachedHtml(
       book.productUrl,
       cacheFileName,
-      { log: true },
+      { log: false },
     );
 
     if (fromCache) cacheHits += 1;
-    else fetched += 1;
+    else {
+      fetched += 1;
+      console.log(`FETCH  ${book.productUrl}`);
+    }
 
     records.push(
       extractRawRecord(html, {
@@ -200,16 +243,59 @@ async function extractAllRawRecords(books) {
   return { records, fetched, cacheHits };
 }
 
-async function main() {
-  const books = await discoverBooks();
-  const { records, fetched, cacheHits } = await extractAllRawRecords(books);
+/**
+ * Validate every record. Failures go to errors.json with a reason.
+ * Identity = product_url (canonical) — duplicates overwrite, so a rerun stays at 60.
+ */
+function validateAndDedupe(rawRecords) {
+  const validByUrl = new Map();
+  const errors = [];
 
-  console.log("\n--- sample raw record ---");
-  console.log(JSON.stringify(records[0], null, 2));
+  for (const raw of rawRecords) {
+    const candidate = normalizeRecord(raw);
+    const result = BookRecordSchema.safeParse(candidate);
+
+    if (!result.success) {
+      errors.push({
+        product_url: raw.product_url ?? null,
+        reason: result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`),
+        record: candidate,
+      });
+      continue;
+    }
+
+    validByUrl.set(result.data.product_url, result.data);
+  }
+
+  return { books: [...validByUrl.values()], errors };
+}
+
+async function writeOutput(books, errors) {
+  await mkdir(OUTPUT_DIR, { recursive: true });
+  await writeFile(BOOKS_PATH, JSON.stringify(books, null, 2) + "\n", "utf8");
+  await writeFile(ERRORS_PATH, JSON.stringify(errors, null, 2) + "\n", "utf8");
+}
+
+async function main() {
+  const discovered = await discoverBooks();
+  const { records, fetched, cacheHits } = await extractAllRawRecords(discovered);
+  const { books, errors } = validateAndDedupe(records);
+  await writeOutput(books, errors);
+
+  const pricesAreNumbers = books.every((b) => typeof b.price_gbp === "number");
+  const urlsAreHttps = books.every((b) => b.product_url.startsWith("https://"));
+
+  console.log("\n--- sample normalized record ---");
+  console.log(JSON.stringify(books[0], null, 2));
   console.log("---");
   console.log(
     `detail_pages=${records.length}  network_fetches=${fetched}  cache_hits=${cacheHits}`,
   );
+  console.log(
+    `valid=${books.length}  invalid=${errors.length}  price_gbp_numbers=${pricesAreNumbers}  https_urls=${urlsAreHttps}`,
+  );
+  console.log(`wrote ${BOOKS_PATH}`);
+  console.log(`wrote ${ERRORS_PATH}`);
 }
 
 main().catch((err) => {

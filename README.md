@@ -6,7 +6,7 @@ A small, polite scraping pipeline for the [Books to Scrape](https://books.toscra
 
 ## Lane
 
-Node.js 20+ · built-in `fetch` · Cheerio · Zod (later stages)
+Node.js 20+ · built-in `fetch` · Cheerio · Zod
 
 ## Target classification
 
@@ -42,12 +42,30 @@ npm start
 - **Status check:** only HTTP 200 is treated as a successful page
 - **Cache:** HTML is saved under `cache/`; development re-reads the file instead of re-hitting the site
 
+## Record schema (Zod)
+
+Each stored book in `output/books.json`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `title` | string | required |
+| `product_url` | `https://` URL | canonical identity (dedupe key) |
+| `price_text` | string | original scraped text, e.g. `£51.77` |
+| `price_gbp` | number | parsed from `price_text` |
+| `availability_text` | string | required |
+| `rating_text` | string | e.g. `Three` |
+| `description` | string \| null | optional; null when missing |
+| `source_page` | `https://` URL | catalogue page provenance |
+| `fetched_at` | ISO datetime | when the detail HTML was fetched |
+
+Invalid records are written to `output/errors.json` with a reason — they never enter `books.json`.
+
 ## Status
 
 - [x] Stage 0 — classify scraping target
 - [x] Stage 1 — fetch and cache HTML
 - [x] Stage 2 — discover three catalogue pages
 - [x] Stage 3 — extract book details
-- [ ] Stage 4 — validate normalized records
+- [x] Stage 4 — validate normalized records
 - [ ] Stage 5 — survive failures, report the run
 - [ ] Stage 6 — publish scraper evidence
